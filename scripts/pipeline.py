@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
-CODE_VERSION = "v8.6.6"
+CODE_VERSION = "v8.6.7"
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
 SHEET_ITEMS = "items"
@@ -310,7 +310,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_JSON_PATH = ROOT_DIR / "docs" / "data" / "dashboard.json"
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "ClinicalMicroBriefing/8.6.6 (Academic Surveillance Bot)"})
+HTTP.headers.update({"User-Agent": "ClinicalMicroBriefing/8.6.7 (Academic Surveillance Bot)"})
 
 
 def now_kst() -> datetime.datetime:
@@ -785,6 +785,7 @@ def connect_spreadsheet():
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive.readonly",
+        "https://www.googleapis.com/auth/documents",
     ]
     creds = Credentials.from_service_account_info(info, scopes=scopes)
     gc = gspread.authorize(creds)
@@ -854,6 +855,415 @@ def append_run_log(ss, run_id: str, ts: str, source: str, status: str, fetched: 
         ["run_id", "timestamp", "source", "status", "fetched_count", "new_count", "duplicate_count", "error_message"],
     )
     ws.append_row([run_id, ts, source, status, fetched, added, dup, note or ""], value_input_option="RAW")
+
+
+
+
+# =====================================================================
+# Weekly Auto-Inspection Google Docs Status Board (v8.6.7, Fail-Safe, 0-Won)
+# =====================================================================
+def extract_google_doc_id(raw: str) -> str:
+    s = safe_str(raw)
+    m = re.search(r"/document/d/([a-zA-Z0-9-_]+)", s)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"/d/([a-zA-Z0-9-_]+)", s)
+    return m2.group(1) if m2 else s
+
+
+def _get_service_account_token(scopes: List[str]) -> str:
+    from google.auth.transport.requests import Request
+    from google.oauth2.service_account import Credentials
+
+    raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw_json:
+        raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON 환경변수가 없습니다.")
+    try:
+        info = json.loads(raw_json)
+    except json.JSONDecodeError:
+        info = json.loads(base64.b64decode(raw_json).decode("utf-8"))
+    creds = Credentials.from_service_account_info(info, scopes=scopes)
+    creds.refresh(Request())
+    if not creds.token:
+        raise RuntimeError("Google 서비스 계정 액세스 토큰 발급 실패")
+    return creds.token
+
+
+def _parse_iso_week_from_date_str(date_str: str) -> str:
+    d = parse_flexible_date(date_str)
+    if not d:
+        return ""
+    y, w, _ = d.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def _iso_week_to_ym(week_key: str) -> str:
+    m = re.match(r"^(\d{4})-W(\d{2})$", safe_str(week_key))
+    if not m:
+        return ""
+    y, w = int(m.group(1)), int(m.group(2))
+    jan4 = datetime.date(y, 1, 4)
+    monday_w1 = jan4 - datetime.timedelta(days=jan4.isoweekday() - 1)
+    thursday = monday_w1 + datetime.timedelta(days=(w - 1) * 7 + 3)
+    return thursday.strftime("%Y-%m")
+
+
+def _estimate_run_tokens_and_cost(
+    p1_calls: int,
+    p2_calls: int,
+    lite_calls: int,
+    fb_calls: int,
+) -> Tuple[float, int]:
+    """
+    보수적 단가 기준 추정 API 비용 산출 (USD & KRW, 1 USD = 1,400 KRW):
+    - Pass 1 (gemini-4-hydrogen low): 약 $0.0055 / 건
+    - Pass 2 (gemini-4-hydrogen high): 약 $0.0150 / 건
+    - 경량 경보 (gemini-3.5-flash-lite): 약 $0.0005 / 건
+    - 503 우회 (gemini-3.6-flash): 약 $0.0030 / 건
+    """
+    usd = (
+        p1_calls * 0.0055
+        + p2_calls * 0.0150
+        + lite_calls * 0.0005
+        + fb_calls * 0.0030
+    )
+    krw = int(round(usd * 1400))
+    return round(usd, 3), krw
+
+
+def build_weekly_status_report_text(
+    ss,
+    cfg_map: Dict[str, str],
+    run_context: Dict[str, Any],
+) -> str:
+    """
+    [AI 비용 0원] Google Docs 현황판([주간 업데이트 현황판] 임상미생물 브리핑)에 기록할
+    5대 고정 섹션(최대 4,000~5,500자) 리포트 텍스트 생성.
+    """
+    now_str = now_kst_str()
+    mode_name = safe_str(run_context.get("mode")) or "unknown"
+    status_str = safe_str(run_context.get("status")) or "Success"
+    elapsed_sec = run_context.get("elapsed_sec")
+    elapsed_txt = f"{elapsed_sec:.1f}초" if isinstance(elapsed_sec, (int, float)) else "-"
+
+    # 8개 메인 탭 로드 및 행 수 집계
+    items_rows = read_sheet_as_dicts(ss, SHEET_ITEMS)
+    surv_rows = read_sheet_as_dicts(ss, SHEET_KDCA_SURV)
+    hai_rows = read_sheet_as_dicts(ss, SHEET_HAI_STATS)
+    logs_rows = read_sheet_as_dicts(ss, SHEET_LOGS)
+    try:
+        ivd_rows = read_sheet_as_dicts(ss, SHEET_IVD)
+    except Exception:
+        ivd_rows = []
+    try:
+        ivd_panel_rows = read_sheet_as_dicts(ss, SHEET_IVD_PANELS)
+    except Exception:
+        ivd_panel_rows = []
+    try:
+        kdca_guide_rows = read_sheet_as_dicts(ss, SHEET_KDCA_GUIDELINES)
+    except Exception:
+        kdca_guide_rows = []
+
+    tab_counts = {
+        "items": len(items_rows),
+        "kdca_surveillance": len(surv_rows),
+        "hai_stats": len(hai_rows),
+        "ivd_catalog": len(ivd_rows),
+        "ivd_panels": len(ivd_panel_rows),
+        "kdca_guidelines": len(kdca_guide_rows),
+        "run_logs": len(logs_rows),
+        "config": len(cfg_map),
+    }
+
+    # dashboard.json 메타 확인
+    dj_generated = "-"
+    dj_total_items = 0
+    if OUTPUT_JSON_PATH.exists():
+        try:
+            dj_obj = json.loads(OUTPUT_JSON_PATH.read_text(encoding="utf-8"))
+            dj_generated = safe_str((dj_obj.get("meta") or {}).get("generated_at")) or "-"
+            dj_total_items = safe_int((dj_obj.get("meta") or {}).get("total_items"))
+        except Exception:
+            pass
+
+    # DB 무결성 점검
+    active_items = [r for r in items_rows if safe_str(r.get("content_type")) != "duplicate" and safe_str(r.get("uid"))]
+    dup_items_cnt = sum(1 for r in items_rows if safe_str(r.get("content_type")) == "duplicate")
+    seen_uids: Set[str] = set()
+    dup_uid_cnt = 0
+    missing_title_ko = 0
+    missing_fact = 0
+    missing_score = 0
+    for r in active_items:
+        u = safe_str(r.get("uid"))
+        if u in seen_uids:
+            dup_uid_cnt += 1
+        seen_uids.add(u)
+        if not safe_str(r.get("title_ko")):
+            missing_title_ko += 1
+        if not safe_str(r.get("fact_summary_ko")):
+            missing_fact += 1
+        if safe_float(r.get("importance_score")) is None:
+            missing_score += 1
+
+    # 신규 유입 항목 식별 (run_context에 전달된 new_uids 우선, 없으면 최신 collected_at 기준)
+    new_uids: Set[str] = set(run_context.get("new_uids") or [])
+    new_records = [r for r in active_items if safe_str(r.get("uid")) in new_uids] if new_uids else []
+    if not new_records and mode_name == "collect":
+        latest_ts = max((safe_str(r.get("collected_at")) for r in active_items), default="")
+        if latest_ts:
+            new_records = [r for r in active_items if safe_str(r.get("collected_at")) == latest_ts]
+
+    new_papers = [r for r in new_records if (safe_str(r.get("content_type")) or "paper") == "paper"]
+    new_guides = [r for r in new_records if safe_str(r.get("content_type")) == "guideline"]
+    new_outbreaks = [r for r in new_records if safe_str(r.get("content_type")) == "outbreak"]
+
+    src_breakdown: Dict[str, int] = {}
+    for r in new_records:
+        s = safe_str(r.get("source")) or "기타"
+        src_breakdown[s] = src_breakdown.get(s, 0) + 1
+    src_summary_str = ", ".join(f"{k} {v}건" for k, v in sorted(src_breakdown.items(), key=lambda x: (-x[1], x[0]))) or "신규 유입 없음"
+
+    # 신규 Must-Read(85+) & Critical Exception(E1~E4)
+    new_highlights = [
+        r for r in new_records
+        if safe_str(r.get("importance")) == "Must-Read" or safe_str(r.get("critical_exception")) in EXCEPTION_LABELS
+    ]
+    new_highlights.sort(
+        key=lambda r: (
+            1 if safe_str(r.get("critical_exception")) in EXCEPTION_LABELS else 0,
+            safe_int(r.get("importance_score")),
+        ),
+        reverse=True,
+    )
+
+    # 최신 주차(week_key) 주간 브리핑 TOP 5 확정 목록
+    all_weeks = sorted({safe_str(r.get("week_key")) for r in active_items if safe_str(r.get("week_key"))}, reverse=True)
+    latest_wk = all_weeks[0] if all_weeks else get_iso_week_key(today_kst_str())
+    wk_papers = [
+        r for r in active_items
+        if safe_str(r.get("week_key")) == latest_wk and (safe_str(r.get("content_type")) or "paper") == "paper"
+    ]
+    wk_papers.sort(
+        key=lambda r: (
+            1 if safe_str(r.get("critical_exception")) in EXCEPTION_LABELS else 0,
+            safe_int(r.get("importance_score")),
+            safe_str(r.get("pub_date")),
+        ),
+        reverse=True,
+    )
+    top5_papers = wk_papers[:5]
+
+    # 감시 통계 요약 (build_surveillance_payload 재활용, 비용 0원)
+    surv_payload = build_surveillance_payload(surv_rows, hai_rows)
+    ref_ym = _iso_week_to_ym(latest_wk) or surv_payload.get("latestMonth", "")
+    snapshots = surv_payload.get("monthlySnapshots") or {}
+    snap_alerts = snapshots.get(ref_ym) or surv_payload.get("surgeAlerts") or []
+    hai_cards = surv_payload.get("haiCards") or []
+    cre_stats = surv_payload.get("creStats") or {}
+
+    # 오류·이상 징후 집계
+    err_msgs: List[str] = [safe_str(x) for x in (run_context.get("errors") or []) if safe_str(x)]
+    latest_log_err = safe_str(logs_rows[-1].get("error_message")) if logs_rows else ""
+    combined_err_blob = " | ".join(err_msgs + ([latest_log_err] if latest_log_err else []))
+    cnt_429 = len(re.findall(r"429|RESOURCE_EXHAUSTED|quota", combined_err_blob, re.IGNORECASE))
+    fb_calls = safe_int(run_context.get("fallback_hits"))
+    copub_blocked = safe_int(run_context.get("copub_dup_count"))
+    rem_m = re.search(r"미수집 잔여\s*(\d+)\s*건", combined_err_blob)
+    rem_cnt = int(rem_m.group(1)) if rem_m else 0
+
+    anomaly_reasons: List[str] = []
+    if status_str not in ("Success",):
+        anomaly_reasons.append(f"실행상태 {status_str}")
+    if cnt_429 > 0:
+        anomaly_reasons.append(f"HTTP 429 할당량 경고 {cnt_429}건")
+    if err_msgs:
+        anomaly_reasons.append(f"실행 오류 {len(err_msgs)}건")
+    if dup_uid_cnt > 0:
+        anomaly_reasons.append(f"UID 중복 {dup_uid_cnt}건")
+    if missing_title_ko > 0 or missing_fact > 0 or missing_score > 0:
+        anomaly_reasons.append(f"필수필드 누락(제목:{missing_title_ko}/요약:{missing_fact}/점수:{missing_score})")
+    overall_health = (
+        f"[주의/점검 필요 — {', '.join(anomaly_reasons)}]"
+        if anomaly_reasons
+        else "[정상 — 오류 및 DB 무결성 이상 없음]"
+    )
+
+    # API 호출 및 비용 추정 (이번 실행 + 최근 30일 누적)
+    p1_calls = safe_int(run_context.get("p1_calls"))
+    p2_calls = safe_int(run_context.get("p2_calls"))
+    lite_calls = safe_int(run_context.get("lite_calls"))
+    run_usd, run_krw = _estimate_run_tokens_and_cost(p1_calls, p2_calls, lite_calls, fb_calls)
+
+    cutoff_30d = (now_kst() - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    recent_30d_items = [
+        r for r in active_items
+        if safe_str(r.get("collected_at"))[:10] >= cutoff_30d and safe_str(r.get("summary_meta")).startswith("v8.")
+    ]
+    m30_p1 = sum(1 for r in recent_30d_items if safe_str(r.get("content_type")) != "outbreak")
+    m30_p2 = sum(1 for r in recent_30d_items if "+P2:" in safe_str(r.get("summary_meta")))
+    m30_lite = sum(1 for r in recent_30d_items if safe_str(r.get("content_type")) == "outbreak")
+    m30_usd, m30_krw = _estimate_run_tokens_and_cost(m30_p1, m30_p2, m30_lite, 0)
+
+    lite_model, deep_model, fallback_model, _, _ = get_gemini_models(cfg_map)
+
+    lines: List[str] = [
+        f"[주간 업데이트 현황판] 임상미생물 브리핑 ({CODE_VERSION})",
+        f"자동 갱신 시각: {now_str} KST",
+        "=" * 54,
+        "",
+        "[1. 실행 요약]",
+        f"- 실행 시각(KST): {now_str}",
+        f"- 실행 모드: {mode_name} | 코드 버전: {CODE_VERSION}",
+        f"- 실행 상태: {status_str} | 소요 시간: {elapsed_txt}",
+        f"- dashboard.json 생성 시각: {dj_generated}",
+        f"- 대시보드 활성 항목 수: {dj_total_items}건 (시트 활성 {len(active_items)}건 / duplicate 제외 {dup_items_cnt}건)",
+        "",
+        "[2. 오류 및 이상 징후 점검]",
+        f"- 종합 판정: {overall_health}",
+        f"- HTTP 429(할당량 초과): {cnt_429}건 | HTTP 503 자동 우회({fallback_model}): {fb_calls}건",
+        f"- 실행 오류 건수: {len(err_msgs)}건" + (f" ({' / '.join(err_msgs[:3])})" if err_msgs else " (없음)"),
+        f"- 미수집 잔여 건수: {rem_cnt}건 | 동시 게재 중복 자동 차단(0원): {copub_blocked}건",
+        f"- DB 무결성: UID 중복 {dup_uid_cnt}건 | 누락(한글제목 {missing_title_ko}건 · 요약 {missing_fact}건 · 점수 {missing_score}건)",
+        "",
+        "[3. 이번 실행 신규 유입 및 주간 브리핑 TOP 5]",
+        f"- 신규 수집 총계: {len(new_records)}건 (논문 {len(new_papers)}편 · 가이드라인 {len(new_guides)}편 · 경보 {len(new_outbreaks)}건)",
+        f"- 출처별 신규 유입: {src_summary_str}",
+        f"- 신규 필독(Must-Read 85+) · 예외(E1~E4) 선별 ({len(new_highlights)}건):",
+    ]
+
+    if new_highlights:
+        for idx, r in enumerate(new_highlights[:10], 1):
+            ce = safe_str(r.get("critical_exception"))
+            ce_tag = f" [{ce}]" if ce else ""
+            sc = safe_int(r.get("importance_score"))
+            t_ko = safe_str(r.get("title_ko"))[:75]
+            rsn = safe_str(r.get("exception_reason") or r.get("importance_reason"))[:90]
+            lines.append(
+                f"  {idx}) [{safe_str(r.get('source'))} · {safe_str(r.get('pub_date'))} · {sc}점{ce_tag}] {t_ko}"
+            )
+            if rsn:
+                lines.append(f"     → 사유: {rsn}")
+    else:
+        lines.append("  - 이번 실행에서 신규로 추가된 Must-Read/예외 항목 없음")
+
+    lines.append(f"- 최신 주차({latest_wk}) 주간 브리핑 필독 논문 TOP 5:")
+    if top5_papers:
+        for idx, r in enumerate(top5_papers, 1):
+            ce = safe_str(r.get("critical_exception"))
+            ce_tag = f" [예외 {ce}]" if ce else ""
+            sc = safe_int(r.get("importance_score"))
+            lines.append(
+                f"  #{idx} [{safe_str(r.get('source'))} · {sc}점{ce_tag}] {safe_str(r.get('title_ko'))[:85]}"
+            )
+    else:
+        lines.append(f"  - {latest_wk} 주차에 등록된 논문 없음")
+
+    lines.extend([
+        "",
+        "[4. 감시 통계 및 DB 규모 현황]",
+        (
+            f"- 8개 탭 행 수: items {tab_counts['items']} | kdca_surveillance {tab_counts['kdca_surveillance']} | "
+            f"hai_stats {tab_counts['hai_stats']} | ivd_catalog {tab_counts['ivd_catalog']} | "
+            f"ivd_panels {tab_counts['ivd_panels']} | kdca_guidelines {tab_counts['kdca_guidelines']} | "
+            f"run_logs {tab_counts['run_logs']} | config {tab_counts['config']}"
+        ),
+        f"- 기준월({ref_ym or '-'}) 전수감시 이상 감지 ({len(snap_alerts)}건):",
+    ])
+    if snap_alerts:
+        for al in snap_alerts[:5]:
+            lines.append(f"  · {safe_str(al.get('disease'))}: {safe_str(al.get('reason'))}")
+    else:
+        lines.append("  · 해당 기준월 전수감시 급증·긴급 감지 없음")
+
+    hai_summary_parts = []
+    for hc in hai_cards:
+        bspc = hc.get("bloodSpc") or {}
+        hai_summary_parts.append(f"{hc.get('pathogen')}({hc.get('bloodRate')}, {bspc.get('label', '-')})")
+    cre_eval_val = cre_stats.get("evalValue")
+    cre_txt = (
+        f"2급 CRE({cre_stats.get('evalPeriod', '-')}: {int(cre_eval_val):,}건, {cre_stats.get('label', '-')})"
+        if cre_eval_val is not None
+        else "2급 CRE(집계중)"
+    )
+    lines.append(f"- 4급 HAI(혈액) & 2급 CRE 추이: {', '.join(hai_summary_parts)} | {cre_txt}")
+
+    lines.extend([
+        "",
+        "[5. 이번 실행 API 사용량 및 추정 비용]",
+        f"- Pass 1 ({deep_model}, low): {p1_calls}건 | Pass 2 ({deep_model}, high): {p2_calls}건",
+        f"- 경량 경보 ({lite_model}): {lite_calls}건 | 503 우회 ({fallback_model}): {fb_calls}건",
+        f"- 이번 실행 추정 비용: 약 ${run_usd:.3f} (약 {run_krw:,}원 · 환율 1,400원 기준)",
+        f"- 최근 30일 누적 추정({cutoff_30d}~): 약 ${m30_usd:.2f} (약 {m30_krw:,}원 · P1 {m30_p1}건 / P2 {m30_p2}건 / 경보 {m30_lite}건)",
+    ])
+
+    report = "\n".join(lines)
+    if len(report) > 5800:
+        report = report[:5750] + "\n...(이하 길이 제한으로 생략)"
+    return report
+
+
+def update_weekly_status_doc(ss, cfg_map: Dict[str, str], run_context: Dict[str, Any]) -> None:
+    """
+    [Fail-safe · AI 비용 0원] 전용 Google Docs 현황판 본문을 최신 실행 리포트로 덮어씀.
+    문서 ID 미설정, Docs API 미활성화, 권한 오류 등이 발생해도 절대 예외를 전파하지 않음.
+    """
+    raw_doc_id = safe_str(cfg_map.get("weekly_report_doc_id"))
+    doc_id = extract_google_doc_id(raw_doc_id)
+    if not doc_id:
+        print("[현황판 Docs 건너뜀] config 탭에 'weekly_report_doc_id'가 설정되지 않았습니다.")
+        return
+
+    try:
+        report_text = build_weekly_status_report_text(ss, cfg_map, run_context)
+        token = _get_service_account_token(["https://www.googleapis.com/auth/documents"])
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        doc_url = f"https://docs.googleapis.com/v1/documents/{urllib.parse.quote(doc_id)}"
+
+        # 1) 현재 문서 끝 인덱스 조회
+        get_res = HTTP.get(doc_url, headers=headers, timeout=(15, 30))
+        if get_res.status_code != 200:
+            raise RuntimeError(f"Docs GET HTTP {get_res.status_code}: {get_res.text[:220]}")
+        doc_json = get_res.json()
+        content_elems = (doc_json.get("body") or {}).get("content") or []
+        end_index = 1
+        for el in content_elems:
+            ei = el.get("endIndex")
+            if isinstance(ei, int) and ei > end_index:
+                end_index = ei
+
+        # 2) 기존 본문 전체 삭제 후 최신 리포트 텍스트 삽입
+        requests_payload: List[Dict[str, Any]] = []
+        if end_index > 2:
+            requests_payload.append({
+                "deleteContentRange": {
+                    "range": {
+                        "startIndex": 1,
+                        "endIndex": end_index - 1,
+                    }
+                }
+            })
+        requests_payload.append({
+            "insertText": {
+                "location": {"index": 1},
+                "text": report_text,
+            }
+        })
+
+        upd_res = HTTP.post(
+            f"{doc_url}:batchUpdate",
+            headers=headers,
+            json={"requests": requests_payload},
+            timeout=(15, 30),
+        )
+        if upd_res.status_code != 200:
+            raise RuntimeError(f"Docs batchUpdate HTTP {upd_res.status_code}: {upd_res.text[:220]}")
+        print(f"[OK] 주간 자동 점검 현황판(Google Docs) 갱신 완료 ({len(report_text):,}자)")
+    except Exception as doc_err:
+        print(f"[경고 · Fail-safe] 주간 현황판 Google Docs 갱신 실패(본 작업은 정상 유지): {str(doc_err)[:240]}")
 
 
 # =====================================================================
@@ -4547,9 +4957,27 @@ def mode_reclassify_only() -> None:
     print(f"[OK] {note}")
     append_run_log(ss, "GH_RECLS_" + now_kst().strftime("%Y%m%d_%H%M%S"), now_kst_str(), "RECLASSIFY", "Success", scored, changed, 0, note)
     sync_sheet_to_dashboard_json(ss)
+    cfg_latest = load_config_map(ss)
+    update_weekly_status_doc(
+        ss,
+        cfg_latest,
+        {
+            "mode": "collect",
+            "status": status,
+            "elapsed_sec": time.time() - t0_collect,
+            "new_uids": new_uids_collected,
+            "copub_dup_count": copub_dup_count,
+            "fallback_hits": fallback_hits,
+            "p1_calls": p1_calls,
+            "p2_calls": pass2_hits,
+            "lite_calls": lite_calls,
+            "errors": fetch_errors + ai_errors,
+        },
+    )
 
 
 def mode_collect(allow_h1: bool = False) -> None:
+    t0_collect = time.time()
     ss = connect_spreadsheet()
     cfg = load_config_map(ss)
     item_ws = ss.worksheet(SHEET_ITEMS)
@@ -4819,6 +5247,9 @@ def mode_collect(allow_h1: bool = False) -> None:
     new_count = 0
     fallback_hits = 0
     pass2_hits = 0
+    p1_calls = 0
+    lite_calls = 0
+    new_uids_collected: List[str] = []
     ai_errors: List[str] = []
 
     # Outbreak queue (lite)
@@ -4873,6 +5304,8 @@ def mode_collect(allow_h1: bool = False) -> None:
             if rows_to_append:
                 item_ws.append_rows(rows_to_append, value_input_option="RAW")
                 new_count += len(rows_to_append)
+                lite_calls += len(rows_to_append)
+                new_uids_collected.extend(r[0] for r in rows_to_append)
                 print(f"  + 경보 {len(rows_to_append)}건 저장 ({used_model}, 누적 {new_count}/{len(candidates)})")
             time.sleep(1.0)
         except Exception as e:
@@ -4924,6 +5357,8 @@ def mode_collect(allow_h1: bool = False) -> None:
             if rows_to_append:
                 item_ws.append_rows(rows_to_append, value_input_option="RAW")
                 new_count += len(rows_to_append)
+                p1_calls += len(rows_to_append)
+                new_uids_collected.extend(r[0] for r in rows_to_append)
                 print(f"  + 논문·지침 {len(rows_to_append)}건 저장 (누적 {new_count}/{len(candidates)})")
             time.sleep(1.2)
         except Exception as e:
@@ -5209,18 +5644,21 @@ def mode_build_from_csv(csv_dir: Path) -> None:
 
 def mode_sync_sheet_only() -> None:
     """[AI API 비용 0원] KDCA 전수신고 4년치(최근 3년 동월 기저선) 자동 보강 + 시트 수정분(hai_stats 등) 대시보드 즉시 반영"""
+    t0_sync = time.time()
     ss = connect_spreadsheet()
     kdca_key = os.environ.get("KDCA_API_KEY", "").strip()
     now_str = now_kst_str()
     run_id = "GH_SYNC_" + now_kst().strftime("%Y%m%d_%H%M%S")
     kdca_note = ""
     kdca_cnt = 0
+    sync_errors: List[str] = []
     if kdca_key:
         try:
             kdca_cnt, kdca_note = sync_kdca_surveillance_api(ss, kdca_key, now_str)
             print(f"[KDCA 4년치 동기화 완료 (AI 비용 0원)] {kdca_note}")
         except Exception as e:
             kdca_note = f"KDCA API 동기화 건너뜀({str(e)[:120]}) — 기존 시트 데이터 유지"
+            sync_errors.append(kdca_note)
             print(f"[KDCA 경고] {kdca_note}")
     else:
         kdca_note = "KDCA_API_KEY 미설정 — 기존 시트 데이터로 갱신"
@@ -5236,6 +5674,23 @@ def mode_sync_sheet_only() -> None:
         f"{CODE_VERSION} AI비용0원 시트·전수감시 동기화 · {kdca_note}",
     )
     sync_sheet_to_dashboard_json(ss)
+    cfg_latest = load_config_map(ss)
+    update_weekly_status_doc(
+        ss,
+        cfg_latest,
+        {
+            "mode": "sync_sheet_only",
+            "status": "Success",
+            "elapsed_sec": time.time() - t0_sync,
+            "new_uids": [],
+            "copub_dup_count": 0,
+            "fallback_hits": 0,
+            "p1_calls": 0,
+            "p2_calls": 0,
+            "lite_calls": 0,
+            "errors": sync_errors,
+        },
+    )
 
 
 def mode_sync_kdca_and_dashboard() -> None:
