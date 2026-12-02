@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>임상미생물 주간 브리핑 v8.6.7</title>
+  <title>임상미생물 주간 브리핑 v8.6.8</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <style>
     :root {
@@ -1616,7 +1616,7 @@
     <div class="topbar-inner">
       <div class="brand-row">
         <div>
-          <div class="brand-title">임상미생물 주간 브리핑 <span class="ver-pill">v8.6.7</span></div>
+          <div class="brand-title">임상미생물 주간 브리핑 <span class="ver-pill">v8.6.8</span></div>
           <div class="brand-sub" id="brandSub">GitHub Pages 메인 대시보드 · 데이터 불러오는 중...</div>
         </div>
         <div class="meta-actions">
@@ -1660,7 +1660,7 @@
       <div class="section-box sec-alert" id="secWeeklyAlerts">
         <div class="section-banner">
           <h2 class="section-title"><span class="sec-tag">SECTION A</span> 이상 급증 및 국내·해외 감염병 경보</h2>
-          <span class="section-sub" id="weeklyAlertSub">선택 주차 기준월 월간 전수감시 급증 + 해당 주차 KDCA·WHO 경보</span>
+          <span class="section-sub" id="weeklyAlertSub">1·2급·긴급 경보 · 표본감시 주간소식지 · 일반 동향</span>
         </div>
         <div class="section-body">
           <div id="weeklyAlertsBox" class="item-list"></div>
@@ -2124,7 +2124,7 @@
     <div class="footer-note">
       본 대시보드는 공개 학술 초록(PubMed·Crossref) 및 공식 감염병 통계(KDCA·WHO) 기반 참고 요약입니다.
       AI 해석은 원문 사실과 분리 표기되며, 최종 임상·검사실 의사결정 시 반드시 원문을 확인하세요.
-      (북마크는 현재 기기 브라우저에 개인별 저장 · GitHub Pages 메인 단일화 v8.6.7)
+      (북마크는 현재 기기 브라우저에 개인별 저장 · GitHub Pages 메인 단일화 v8.6.8)
     </div>
   </main>
 
@@ -2450,7 +2450,7 @@
                 p2Chip +
                 (item.content_type === 'outbreak' ? regionBadgeHtml(item) : '<span class="badge b-source">' + esc(item.source) + '</span>') +
                 extraBadgesHtml +
-                '<span class="badge b-cat">' + esc(item.topic_category) + '</span>' +
+                (options.hideTopicBadge ? '' : '<span class="badge b-cat">' + esc(item.topic_category) + '</span>') +
                 (item.is_superseded ? '<span class="badge b-superseded" title="' + esc(item.superseded_by || '최신 개정판으로 대체됨') + '">⚠️ 구버전 · 개정판 대체됨</span>' : '') +
                 '<span class="acc-date">' + esc(item.pub_date) + (item.week_key ? ' · ' + esc(item.week_key) : '') + '</span>' +
               '</div>' +
@@ -2608,6 +2608,22 @@
       );
     }
 
+    function isSentinelWeeklyItem(item) {
+      if (!item) return false;
+      const src = String(item.source || '');
+      const rb = String(item.region_badge || '');
+      return src.indexOf('표본감시 주간소식지') !== -1 || rb.indexOf('표본감시') !== -1;
+    }
+
+    function isTier1UrgentOutbreak(item) {
+      if (!item || isSentinelWeeklyItem(item)) return false;
+      if (isCriticalException(item)) return true;
+      const imp = String(item.importance || '');
+      if (imp === 'Must-Read' || imp === 'High') return true;
+      const hay = String(item.title_ko || '') + ' ' + String(item.title_orig || '') + ' ' + String(item.topic_category || '');
+      return /제?[12]급\s*(?:법정)?감염병|콜레라|에볼라|마버그|라싸|페스트|탄저|두창|MERS|중동호흡기|SARS|니파|야토병|보툴리눔|디프테리아|홍역|백일해|수막구균|CRE|카바페넴내성|VRSA/i.test(hay);
+    }
+
     function renderWeeklyBriefing() {
       const items = (state.data.items || []).filter(x => x.content_type !== 'duplicate');
       const surv = state.data.surveillance || {};
@@ -2629,16 +2645,18 @@
         return dm && dateStrToIsoWeek(dm[1]) === wk;
       });
 
+      // v8.6.8: 월간 일반 2SD 급증 제외 — 제1급 및 제2급 고위험·초저발생 즉시 감지(level === 'critical')만 유지
       const refMonth = isoWeekToYearMonth(wk, weekItems);
       const snapshots = surv.monthlySnapshots || {};
-      const monthAlerts = refMonth && snapshots[refMonth] ? snapshots[refMonth] : [];
+      const rawMonthAlerts = refMonth && snapshots[refMonth] ? snapshots[refMonth] : [];
+      const monthAlerts = rawMonthAlerts.filter(al => al && al.level === 'critical');
 
-      // 동일 주차에 같은 질환의 월간 전수감시 감지와 KDCA 보도자료가 함께 있을 경우 1개 아코디언 카드로 통합
+      // 동일 주차에 같은 질환의 1·2급 전수감시 감지와 KDCA 공식 보도자료가 함께 있을 경우 1개 아코디언 카드로 통합
       const mergedWeekObExtra = {};
       const standaloneMonthAlerts = [];
       monthAlerts.forEach(al => {
         const linkedSameWeek = weekOutbreaks.find(ob => {
-          if (!isDomesticOutbreak(ob)) return false;
+          if (!isDomesticOutbreak(ob) || isSentinelWeeklyItem(ob)) return false;
           const cleanName = String(al.disease || '').replace(/^@/, '').replace(/\(.*?\)/g, '').trim();
           const baseKw = cleanName.replace(/(감염증|열|병|증후군)$/, '').trim() || cleanName;
           const hay = String(ob.title_ko || '') + ' ' + String(ob.title_orig || '');
@@ -2653,7 +2671,18 @@
         }
       });
 
-      const totalAlertsCnt = standaloneMonthAlerts.length + weekOutbreaks.length;
+      // SECTION A 3단계 우선순위 분류:
+      // 1순위(최상단): 제1급·제2급 법정감염병 및 국내외 긴급 경보
+      // 2순위(중단): 금주의 국내 표본감시 핵심 동향 (KDCA 표본감시 주간소식지)
+      // 3순위(하단): 기타 일반 국내·해외 감염병 동향 (Medium·Low)
+      const urgentOutbreaks = weekOutbreaks.filter(ob => !isSentinelWeeklyItem(ob) && isTier1UrgentOutbreak(ob)).sort(compareTopPriority);
+      const sentinelOutbreaks = weekOutbreaks.filter(ob => isSentinelWeeklyItem(ob)).sort(compareTopPriority);
+      const generalOutbreaks = weekOutbreaks.filter(ob => !isSentinelWeeklyItem(ob) && !isTier1UrgentOutbreak(ob)).sort(compareTopPriority);
+
+      const tier1Cnt = standaloneMonthAlerts.length + urgentOutbreaks.length;
+      const tier2Cnt = sentinelOutbreaks.length;
+      const tier3Cnt = generalOutbreaks.length;
+      const totalAlertsCnt = tier1Cnt + tier2Cnt + tier3Cnt;
       const totalGuidesCnt = weekKdcaGuides.length + weekGuides.length + weekStdUpdates.length;
 
       // 필독 논문 TOP 5: Critical Exception 최우선 -> 잔여 슬롯 점수 높은순
@@ -2669,23 +2698,34 @@
       document.getElementById('jCntB').textContent = totalGuidesCnt;
       document.getElementById('jCntC').textContent = displayTop.length;
 
-      // SECTION A: 이상 급증(선택 주차 기준월 스냅샷) + 해당 주차 국내외 경보
-      const baseYears = (surv.baselineYears || []).join('·');
+      // SECTION A 서브타이틀: 1·2급·긴급 경보 N건 · 표본감시 주간소식지 N건 · 일반 동향 N건
       document.getElementById('weeklyAlertSub').textContent =
-        '기준월 ' + (refMonth || '-') + ' 월간 전수감시 감지(' + monthAlerts.length + '건' +
-        (baseYears ? ' · 기저:' + baseYears : '') + ') + ' + wk + ' 국내·해외 경보(' + weekOutbreaks.length + '건)';
+        '1·2급·긴급 경보 ' + tier1Cnt + '건 · 표본감시 주간소식지 ' + tier2Cnt + '건 · 일반 동향 ' + tier3Cnt + '건';
 
       const alertCards = [];
+      // 1순위 (최상단): 전수감시 1·2급 고위험·초저발생 즉시 감지 + 1·2급 법정감염병 및 국내외 긴급 경보
       standaloneMonthAlerts.forEach(entry => {
         alertCards.push(renderMonthlyAlertAccordion(entry.alert, entry.linkedOb, wk));
       });
-      weekOutbreaks.forEach(ob => alertCards.push(renderAccordionCard(ob, {
+      urgentOutbreaks.forEach(ob => alertCards.push(renderAccordionCard(ob, {
         useRegionStripe: true,
         extraBadgesHtml: mergedWeekObExtra[ob.uid] || ''
       })));
+      // 2순위 (중단): 금주의 국내 표본감시 핵심 동향 (KDCA 표본감시 주간소식지)
+      sentinelOutbreaks.forEach(ob => alertCards.push(renderAccordionCard(ob, {
+        useRegionStripe: true,
+        hideTopicBadge: true,
+        extraBadgesHtml: '<span class="badge b-cat">📊 KDCA 표본감시 주간소식지</span>' + (mergedWeekObExtra[ob.uid] || '')
+      })));
+      // 3순위 (하단): 기타 일반 국내·해외 감염병 동향
+      generalOutbreaks.forEach(ob => alertCards.push(renderAccordionCard(ob, {
+        useRegionStripe: true,
+        extraBadgesHtml: mergedWeekObExtra[ob.uid] || ''
+      })));
+
       document.getElementById('weeklyAlertsBox').innerHTML = alertCards.length
         ? alertCards.join('')
-        : '<div class="empty-compact"><span>' + esc(wk) + ' (기준월 ' + esc(refMonth || '-') + ')에 등록된 전수감시 급증 및 국내·해외 감염병 경보가 없습니다.</span></div>';
+        : '<div class="empty-compact"><span>' + esc(wk) + ' (기준월 ' + esc(refMonth || '-') + ')에 등록된 1·2급·긴급 경보 및 표본감시·일반 감염병 동향이 없습니다.</span></div>';
 
       // SECTION B: 법정감염병 지침 · 학회·표준 가이드라인 출간 소식
       document.getElementById('weeklyGuideSub').textContent =

@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
-CODE_VERSION = "v8.6.7"
+CODE_VERSION = "v8.6.8"
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
 SHEET_ITEMS = "items"
@@ -310,7 +310,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_JSON_PATH = ROOT_DIR / "docs" / "data" / "dashboard.json"
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "ClinicalMicroBriefing/8.6.7 (Academic Surveillance Bot)"})
+HTTP.headers.update({"User-Agent": "ClinicalMicroBriefing/8.6.8 (Academic Surveillance Bot)"})
 
 
 def now_kst() -> datetime.datetime:
@@ -1058,9 +1058,18 @@ def build_weekly_status_report_text(
     surv_payload = build_surveillance_payload(surv_rows, hai_rows)
     ref_ym = _iso_week_to_ym(latest_wk) or surv_payload.get("latestMonth", "")
     snapshots = surv_payload.get("monthlySnapshots") or {}
-    snap_alerts = snapshots.get(ref_ym) or surv_payload.get("surgeAlerts") or []
+    raw_snap_alerts = snapshots.get(ref_ym) or surv_payload.get("surgeAlerts") or []
+    snap_alerts = [al for al in raw_snap_alerts if safe_str(al.get("level")) == "critical"]
     hai_cards = surv_payload.get("haiCards") or []
     cre_stats = surv_payload.get("creStats") or {}
+
+    # 최신 표본감시 주간소식지 요약 현황 파악
+    sentinel_items = [
+        r for r in active_items
+        if safe_str(r.get("source")) == "KDCA 표본감시 주간소식지"
+    ]
+    sentinel_items.sort(key=lambda r: (safe_str(r.get("pub_date")), safe_str(r.get("uid"))), reverse=True)
+    latest_sentinel = sentinel_items[0] if sentinel_items else None
 
     # 오류·이상 징후 집계
     err_msgs: List[str] = [safe_str(x) for x in (run_context.get("errors") or []) if safe_str(x)]
@@ -1168,13 +1177,27 @@ def build_weekly_status_report_text(
             f"ivd_panels {tab_counts['ivd_panels']} | kdca_guidelines {tab_counts['kdca_guidelines']} | "
             f"run_logs {tab_counts['run_logs']} | config {tab_counts['config']}"
         ),
-        f"- 기준월({ref_ym or '-'}) 전수감시 이상 감지 ({len(snap_alerts)}건):",
+        f"- 기준월({ref_ym or '-'}) 1급·고위험 초저발생 즉시 감지 ({len(snap_alerts)}건):",
     ])
     if snap_alerts:
         for al in snap_alerts[:5]:
             lines.append(f"  · {safe_str(al.get('disease'))}: {safe_str(al.get('reason'))}")
     else:
-        lines.append("  · 해당 기준월 전수감시 급증·긴급 감지 없음")
+        lines.append("  · 해당 기준월 1급·초저발생 발생 감지 없음")
+
+    if latest_sentinel:
+        s_wk = safe_str(latest_sentinel.get("week_key")) or "-"
+        s_dt = safe_str(latest_sentinel.get("pub_date")) or "-"
+        s_meta = safe_str(latest_sentinel.get("summary_meta")) or "-"
+        s_sc = safe_int(latest_sentinel.get("importance_score"))
+        s_has_fact = bool(safe_str(latest_sentinel.get("fact_summary_ko")))
+        s_model_ok = "gemini-4-hydrogen" in s_meta or "v8.6.8" in s_meta
+        s_state = "심층요약 완료" if (s_has_fact and s_model_ok) else ("요약 완료(구버전)" if s_has_fact else "요약 미완료")
+        lines.append(
+            f"- 최신 표본감시 주간소식지: {s_state} ({s_wk} · {s_dt} · {s_sc}점 · {s_meta}) — {safe_str(latest_sentinel.get('title_ko'))[:55]}"
+        )
+    else:
+        lines.append("- 최신 표본감시 주간소식지: 등록된 주간소식지 없음")
 
     hai_summary_parts = []
     for hc in hai_cards:
@@ -1658,7 +1681,7 @@ def summarize_outbreak_batch(
             '   - score_action (검사실·감염관리 즉각 대응 필요성 20점, "20"|"14"|"8"|"3"): 즉시 감별검사·선제격리·지침 변경=20 / 주의 모니터링=14 / 참고=8 / 영향 미미=3',
             '   - score_novelty (신규성·최초 발생 여부 15점, "15"|"11"|"6"|"2"): 최초 인체감염·10년 만의 국내 발생·신규 유행주의보=15 / 신규 국면=11 / 동일 해외 유행 반복 업데이트(예: 콩고 에볼라 주간 집계)·정례 연보·평시 표본감시=2',
             '5. Critical Exception E4 판정: "NONE" | "E4" — 국내 검사 전략 변경·긴급 대응이 즉각 필요한 공식 경보이고 필수 3조건(검사실 직결, 중대 영향, 공식 근거)을 모두 충족할 때만 "E4".',
-            '6. topic_category: "표본감시 주간요약(호흡기·장관)" | "의료관련감염병·내성(HAI/CRE)" | "국내 긴급경보(KDCA)" | "국제 감염병 경보(WHO)"',
+            '6. topic_category: "표본감시 주간소식지" | "의료관련감염병·내성(HAI/CRE)" | "국내 긴급경보(KDCA)" | "국제 감염병 경보(WHO)"',
             "",
             "\n\n".join(blocks),
         ]
@@ -1677,7 +1700,7 @@ def summarize_outbreak_batch(
                         "topic_category": {
                             "type": "STRING",
                             "enum": [
-                                "표본감시 주간요약(호흡기·장관)",
+                                "표본감시 주간소식지",
                                 "의료관련감염병·내성(HAI/CRE)",
                                 "국내 긴급경보(KDCA)",
                                 "국제 감염병 경보(WHO)",
@@ -1726,8 +1749,105 @@ def summarize_outbreak_batch(
     out: Dict[str, Dict[str, Any]] = {}
     for item in parsed.get("items", []):
         if isinstance(item, dict) and item.get("uid"):
+            if item.get("topic_category") == "표본감시 주간소식지":
+                item["topic_category"] = "표본감시 주간소식지"
             out[str(item["uid"])] = evaluate_outbreak_score_and_exception(item, cutoffs)
     return out, used_model
+
+
+def summarize_sentinel_weekly_item(
+    item: Dict[str, Any],
+    deep_model: str,
+    fallback_model: str,
+    api_key: str,
+    thinking_level: str,
+    cutoffs: Dict[str, int],
+) -> Tuple[Dict[str, Any], str]:
+    """
+    [v8.6.8] KDCA 표본감시 주간소식지 전용 주력 모델(gemini-4-hydrogen, 503 시 gemini-3.6-flash 폴백)
+    계절 가변형 구조화 심층 요약 및 100점 고정 앵커 채점.
+    """
+    raw_txt = safe_str(item.get("rawText")) or safe_str(item.get("title"))
+    prompt = "\n".join(
+        [
+            "당신은 대한민국 대학병원 진단검사의학과(임상미생물학·분자진단·감염관리) 전문의를 지원하는 수석 감시 분석 AI입니다.",
+            f"아래 질병관리청(KDCA) 표본감시 주간소식지({item.get('pubDate', '')}) 원문 및 표 텍스트를 정밀 분석하여 JSON으로 반환하십시오.",
+            "",
+            f"게시일: {item.get('pubDate', '')}",
+            f"제목: {item.get('title', '')}",
+            f"상세 본문 및 표 텍스트:\n{raw_txt[:6500]}",
+            "",
+            "[계절 가변형 구조화 요약 지침 — 절대 준수]",
+            "1. 원문에 없는 수치·병원체·증감을 절대 생성(Hallucination)하지 마십시오. 원문에 실제로 수록된 감시 분야만 추출하십시오.",
+            "2. 호흡기·장관 2개 분야로 고정하지 말고, 해당 주차 소식지 원문에 수록된 모든 계절별 감시 항목을 빠짐없이 구조화하십시오:",
+            "   - [연중 공통] 급성호흡기감염증(인플루엔자 ILI 의사환자 분율, 호흡기 바이러스·세균 9종 검출률, COVID-19 입원환자 등), 장관감염증(바이러스성·세균성·원충성 병원체 검출률)",
+            "   - [봄~여름철(주로 4~9월) 수록 시] 수족구병 및 엔테로바이러스감염증, 안과감염병(유행성각결막염·급성출혈성결막염)",
+            "   - [여름~가을철(주로 5~11월) 수록 시] 매개체(모기·진드기) 밀도 및 병원체 감시(일본뇌염·말라리아·쯔쯔가무시·SFTS 등)",
+            "   - [기타 수록 항목] 기생충·성매개감염병 등 원문에 포함된 모든 감시 요약",
+            "3. fact_summary_ko 작성 규칙:",
+            "   - 원문에 수록된 감시 분야별로 줄바꿈(•) 불릿으로 정리하십시오 (예: • [급성호흡기감염증] ..., • [장관감염증] ..., • [수족구·엔테로바이러스] ..., • [매개체 감시] ...).",
+            "   - 각 분야마다 핵심 수치(분율/검출률/신고건수), 전주 대비 증감 표기(▲ 증가 / ─ 유지 / ▼ 감소), 유행주의보 기준 비교를 명확히 포함하십시오.",
+            "4. ai_clinical_note 작성 규칙 (2~3문장, 반드시 '🚨 [AI 해석 · 검사실 실무 체크포인트] '로 시작):",
+            "   - 대학병원 진단검사의학과 검사실 관점에서 다중 PCR 패널 양성률 대비, 배양·감별검사 유의점, 원내 감염관리 주의 병원체를 2~3줄로 구체화하십시오.",
+            "   - 뻔한 상용구('참고가 될 것으로 사료됩니다', '중요성을 시사합니다' 등)는 절대 쓰지 마십시오.",
+            "5. topic_category: 반드시 '표본감시 주간소식지'로 출력하십시오.",
+            "6. [100점 고정 앵커 채점 (35/30/20/15) — 각 선택지 중 정확히 1개만 선택]:",
+            '   - score_domestic ("35"|"26"|"16"|"6"): 전국 표본감시 공식 주간보고이므로 "35"',
+            '   - score_severity ("30"|"22"|"13"|"5"): 유행주의보 발령·급격한 환자/검출률 폭증=30 / 뚜렷한 계절 증가세=22 / 완만 추세·정례 보고=13 / 저조·유지=5',
+            '   - score_action ("20"|"14"|"8"|"3"): 검사실 다중 PCR·배양 감별·감염관리 즉시 대비 필요=20 / 주의 모니터링=14 / 참고=8 / 영향 미미=3',
+            '   - score_novelty ("15"|"11"|"6"|"2"): 신규 유행주의보 발령·이례적 비계절 유행=15 / 우세 병원체 교체=11 / 일반 계절 추이=6 / 평시 정례 주간소식지=2',
+            '7. Critical Exception E4 판정: "NONE" | "E4" — 유행주의보 발령 등 검사실 대응이 즉각 필요한 공식 경보이고 필수 3조건을 모두 충족할 때만 "E4", 일반 주간 동향은 "NONE".',
+        ]
+    )
+
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "uid": {"type": "STRING"},
+            "title_ko": {"type": "STRING"},
+            "topic_category": {"type": "STRING", "enum": ["표본감시 주간소식지"]},
+            "score_domestic": {"type": "STRING", "enum": ["35", "26", "16", "6"]},
+            "score_severity": {"type": "STRING", "enum": ["30", "22", "13", "5"]},
+            "score_action": {"type": "STRING", "enum": ["20", "14", "8", "3"]},
+            "score_novelty": {"type": "STRING", "enum": ["15", "11", "6", "2"]},
+            "exception_type": {"type": "STRING", "enum": ["NONE", "E4"]},
+            "cond_lab_direct": {"type": "BOOLEAN"},
+            "cond_high_impact": {"type": "BOOLEAN"},
+            "cond_reliable_evidence": {"type": "BOOLEAN"},
+            "exception_reason": {"type": "STRING"},
+            "importance_reason": {"type": "STRING"},
+            "fact_summary_ko": {"type": "STRING"},
+            "ai_clinical_note": {"type": "STRING"},
+        },
+        "required": [
+            "uid",
+            "title_ko",
+            "topic_category",
+            "score_domestic",
+            "score_severity",
+            "score_action",
+            "score_novelty",
+            "exception_type",
+            "cond_lab_direct",
+            "cond_high_impact",
+            "cond_reliable_evidence",
+            "exception_reason",
+            "importance_reason",
+            "fact_summary_ko",
+            "ai_clinical_note",
+        ],
+    }
+
+    parsed, used_model = call_gemini_with_fallback(
+        prompt, schema, deep_model, fallback_model, api_key, 0.1, thinking_level, timeout_read=120
+    )
+    parsed["uid"] = item["uid"]
+    parsed["topic_category"] = "표본감시 주간소식지"
+    raw_note = safe_str(parsed.get("ai_clinical_note"))
+    raw_note = re.sub(r"^(?:🚨\s*)?\[?\s*AI\s*해석[^\]]*\]?\s*[:：\-]?\s*", "", raw_note, flags=re.IGNORECASE).strip()
+    parsed["ai_clinical_note"] = f"🚨 [AI 해석 · 검사실 실무 체크포인트] {raw_note}" if raw_note else ""
+    evaluated = evaluate_outbreak_score_and_exception(parsed, cutoffs)
+    return evaluated, used_model
 
 
 # =====================================================================
@@ -1901,6 +2021,35 @@ def sync_kdca_surveillance_api(ss, kdca_api_key: str, now_str: str) -> Tuple[int
     return len(body), f"{now_year - 3}~{now_year}년 전수감시 {len(body)}건 갱신 (3년 동월 기저선 확보, {now_year}년 {cnt_cur}건 포함)"
 
 
+def _extract_kdca_sentinel_detail_text(html_text: str, title: str = "") -> str:
+    """표본감시 주간소식지 상세 페이지 HTML에서 본문 및 표(table) 수치를 온전히 보존해 추출"""
+    if not html_text:
+        return ""
+    s = re.sub(r"<(script|style|nav|header|footer)[^>]*>[\s\S]*?</\1>", " ", str(html_text), flags=re.IGNORECASE)
+    s = re.sub(r"</(?:td|th)>", " | ", s, flags=re.IGNORECASE)
+    s = re.sub(r"<(?:br\s*/?|/tr|/p|/div|/li|/h[1-6])>", "\n", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]*>", " ", s)
+    s = html.unescape(s)
+    lines: List[str] = []
+    for raw_ln in s.splitlines():
+        ln = re.sub(r"[ \t\r\f\v]+", " ", raw_ln).strip()
+        ln = re.sub(r"(?:\s*\|\s*)+", " | ", ln).strip(" |")
+        if ln:
+            lines.append(ln)
+    joined = "\n".join(lines)
+    if title:
+        anchor = title[:12].strip()
+        idx = joined.find(anchor) if anchor else -1
+        if idx > -1:
+            joined = joined[idx:]
+    for end_marker in ("\n이전글", "\n다음글", "\n목록\n", "\n목록 |"):
+        eidx = joined.find(end_marker)
+        if eidx > 40:
+            joined = joined[:eidx]
+            break
+    return joined[:6500].strip()
+
+
 def fetch_kdca_sentinel_weekly(start_date_str: str, existing_uids: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
     cutoff = parse_flexible_date(start_date_str) or datetime.date(2026, 7, 1)
     existing = existing_uids or set()
@@ -1938,17 +2087,20 @@ def fetch_kdca_sentinel_weekly(start_date_str: str, existing_uids: Optional[Set[
 
             uid = f"KDCA_SENTINEL_{doc_no}"
             detail_url = f"https://dportal.kdca.go.kr/pot/bbs/BD_selectBbs.do?q_bbsSn=1010&q_bbsDocNo={doc_no}&q_clsfNo=2"
+            view_url = f"https://dportal.kdca.go.kr/pot/bbs/BD_selectBbsView.do?q_bbsSn=1010&q_bbsDocNo={doc_no}&q_clsfNo=2"
             body_text = title
             if uid not in existing:
-                try:
-                    time.sleep(0.25)
-                    d_res = HTTP.get(detail_url, timeout=(15, 25))
-                    if d_res.status_code == 200:
-                        clean = strip_html(d_res.text)
-                        idx = clean.find(title[:12])
-                        body_text = clean[idx : idx + 2500] if idx > -1 else clean[:2000]
-                except Exception:
-                    pass
+                for cand_url in (detail_url, view_url):
+                    try:
+                        time.sleep(0.25)
+                        d_res = HTTP.get(cand_url, timeout=(15, 25))
+                        if d_res.status_code == 200:
+                            extracted = _extract_kdca_sentinel_detail_text(d_res.text, title)
+                            if len(extracted) >= 120:
+                                body_text = extracted
+                                break
+                    except Exception:
+                        pass
 
             out.append(
                 {
@@ -2652,85 +2804,9 @@ def build_surveillance_payload(surv_rows: List[Dict[str, Any]], hai_rows: List[D
                     )
                 continue
 
-            if is_cre:
-                # 비계절성 우상향 내성균: 직전 12개월 이동평균 + 2SD 초과 시 경보 (진행 중 당월 제외)
-                if partial_ym and ym == partial_ym:
-                    continue
-                prior_pts = [(p, c) for p, c in sorted(entry["byPeriod"].items()) if p < ym][-12:]
-                if len(prior_pts) >= 6:
-                    mean_v, sd_v = _calc_sample_mean_sd([c for _, c in prior_pts])
-                    if mean_v and sd_v and sd_v > 0:
-                        z = (cnt - mean_v) / sd_v
-                        pct = round(((cnt - mean_v) / mean_v) * 100, 1)
-                        if z > 2.0 and (cnt - mean_v) >= 50:
-                            m_alerts.append(
-                                {
-                                    "region": "국내 · KDCA",
-                                    "level": "surge",
-                                    "method": f"최근 {len(prior_pts)}개월 평균+2SD",
-                                    "disease": name,
-                                    "period": ym,
-                                    "count": int(cnt),
-                                    "zScore": round(z, 2),
-                                    "vsBaselinePct": pct,
-                                    "reason": f"최근 {len(prior_pts)}개월 평균({mean_v:,.0f}건) 대비 +{pct}% (+{z:.1f} SD · 금월 {int(cnt):,}건)",
-                                }
-                            )
-                continue
-
-            # 계절성·일반 전수신고: 최근 3년(YYYY-3 ~ YYYY-1) 동월 기저선 평균 + 2SD 하이브리드
-            hist_same_mm = []
-            for delta_yr in (1, 2, 3):
-                hk = f"{yr_int - delta_yr}-{mm_str}"
-                if hk in entry["byPeriod"]:
-                    hist_same_mm.append(entry["byPeriod"][hk])
-
-            if len(hist_same_mm) >= 2:
-                mean_v, sd_v = _calc_sample_mean_sd(hist_same_mm)
-                if mean_v is not None and mean_v > 0:
-                    pct = round(((cnt - mean_v) / mean_v) * 100, 1)
-                    abs_diff = cnt - mean_v
-                    z = ((cnt - mean_v) / sd_v) if (sd_v and sd_v > 0) else (9.9 if cnt > mean_v else 0.0)
-                    is_surge = (
-                        cnt >= 10
-                        and abs_diff >= 10
-                        and pct >= 30.0
-                        and ((sd_v and sd_v > 0 and z > 2.0) or ((not sd_v or sd_v == 0) and cnt >= mean_v * 1.5))
-                    )
-                    if is_surge:
-                        z_txt = f", +{z:.1f} SD" if (sd_v and sd_v > 0) else ""
-                        m_alerts.append(
-                            {
-                                "region": "국내 · KDCA",
-                                "level": "surge",
-                                "method": f"최근 {len(hist_same_mm)}년 동월 평균+2SD",
-                                "disease": name,
-                                "period": ym,
-                                "count": int(cnt),
-                                "zScore": round(z, 2) if (sd_v and sd_v > 0) else None,
-                                "vsBaselinePct": pct,
-                                "reason": f"최근 {len(hist_same_mm)}년 동월 평균({mean_v:,.1f}건) 대비 +{pct}%{z_txt} (금월 {int(cnt):,}건)",
-                            }
-                        )
-            elif len(hist_same_mm) == 1:
-                # 2023~2024 소급 전 또는 신규 전수감시 전환 질환 안전 폴백: 전년 동월(YoY) 비교 (절대 직전 4개월 비교 금지)
-                yoy_val = hist_same_mm[0]
-                if yoy_val > 0:
-                    pct = round(((cnt - yoy_val) / yoy_val) * 100, 1)
-                    if cnt >= 10 and (cnt - yoy_val) >= 10 and pct >= 50.0:
-                        m_alerts.append(
-                            {
-                                "region": "국내 · KDCA",
-                                "level": "surge",
-                                "method": "전년 동월 대비(YoY)",
-                                "disease": name,
-                                "period": ym,
-                                "count": int(cnt),
-                                "zScore": None,
-                                "vsBaselinePct": pct,
-                                "reason": f"전년 동월({int(yoy_val):,}건) 대비 +{pct}% (금월 {int(cnt):,}건 · 3년 기저선 확보 전)",
-                            }
-                        )
+            # [v8.6.8] 일반 전수신고(A형간염 등) 및 월간 평균+2SD 급증 알림 생성 제외
+            # (제1급 및 제2급 고위험·초저발생 감염병의 월 1건 이상 즉시 감지(level == "critical")만 monthlySnapshots에 유지)
+            continue
 
         m_alerts.sort(
             key=lambda x: (
@@ -4407,7 +4483,11 @@ def write_dashboard_json(
                 "collected_at": safe_str(r.get("collected_at")),
                 "title_orig": title_orig,
                 "title_ko": title_ko,
-                "topic_category": normalize_guideline_topic_category(r.get("topic_category"), title_orig, title_ko) if ctype == "guideline" else (safe_str(r.get("topic_category")) or "기타"),
+                "topic_category": (
+                    normalize_guideline_topic_category(r.get("topic_category"), title_orig, title_ko)
+                    if ctype == "guideline"
+                    else ("표본감시 주간소식지" if source == "KDCA 표본감시 주간소식지" else (safe_str(r.get("topic_category")) or "기타"))
+                ),
                 "importance": safe_str(r.get("importance")) or "Medium",
                 "importance_score": score_val,
                 "score_breakdown": safe_str(r.get("score_breakdown")),
@@ -4957,23 +5037,6 @@ def mode_reclassify_only() -> None:
     print(f"[OK] {note}")
     append_run_log(ss, "GH_RECLS_" + now_kst().strftime("%Y%m%d_%H%M%S"), now_kst_str(), "RECLASSIFY", "Success", scored, changed, 0, note)
     sync_sheet_to_dashboard_json(ss)
-    cfg_latest = load_config_map(ss)
-    update_weekly_status_doc(
-        ss,
-        cfg_latest,
-        {
-            "mode": "collect",
-            "status": status,
-            "elapsed_sec": time.time() - t0_collect,
-            "new_uids": new_uids_collected,
-            "copub_dup_count": copub_dup_count,
-            "fallback_hits": fallback_hits,
-            "p1_calls": p1_calls,
-            "p2_calls": pass2_hits,
-            "lite_calls": lite_calls,
-            "errors": fetch_errors + ai_errors,
-        },
-    )
 
 
 def mode_collect(allow_h1: bool = False) -> None:
@@ -5252,9 +5315,56 @@ def mode_collect(allow_h1: bool = False) -> None:
     new_uids_collected: List[str] = []
     ai_errors: List[str] = []
 
+    sentinel_q = [x for x in outbreak_q if x.get("source") == "KDCA 표본감시 주간소식지"]
+    other_outbreak_q = [x for x in outbreak_q if x.get("source") != "KDCA 표본감시 주간소식지"]
+
+    # Sentinel Weekly Bulletin queue -> Primary Deep Model (gemini-4-hydrogen, fallback: gemini-3.6-flash)
+    for it in sentinel_q:
+        try:
+            ai, used_model = summarize_sentinel_weekly_item(
+                it, deep_model, fallback_model, gemini_key, thinking_p2, cutoffs
+            )
+            if used_model != deep_model:
+                fallback_hits += 1
+            week_key = get_iso_week_key(it["pubDate"] or today_str)
+            row_val = [
+                it["uid"],
+                it["source"],
+                it["pubDate"],
+                now_str,
+                it["title"],
+                ai.get("title_ko") or it["title"],
+                "표본감시 주간소식지",
+                ai["importance"],
+                ai.get("fact_summary_ko") or "",
+                ai.get("ai_clinical_note") or "",
+                "",
+                "",
+                it.get("sourceUrl", ""),
+                it.get("accessStatus", "표본감시 주간소식지"),
+                False,
+                "outbreak",
+                week_key,
+                f"{CODE_VERSION}|{used_model}({thinking_p2})",
+                ai.get("importance_reason", ""),
+                ai["importance_score"],
+                ai["score_breakdown"],
+                ai["critical_exception"],
+                ai["exception_reason"],
+            ]
+            item_ws.append_rows([row_val], value_input_option="RAW")
+            new_count += 1
+            pass2_hits += 1
+            new_uids_collected.append(it["uid"])
+            print(f"  + 표본감시 주간소식지 심층요약 저장: {it['uid']} ({used_model}, 누적 {new_count}/{len(candidates)})")
+            time.sleep(1.0)
+        except Exception as e:
+            ai_errors.append(f"{it['uid']}: {str(e)[:120]}")
+            print(f"  [표본감시 요약 오류] {it['uid']}: {e}")
+
     # Outbreak queue (lite)
-    for offset in range(0, len(outbreak_q), GEMINI_LITE_BATCH_SIZE):
-        chunk = outbreak_q[offset : offset + GEMINI_LITE_BATCH_SIZE]
+    for offset in range(0, len(other_outbreak_q), GEMINI_LITE_BATCH_SIZE):
+        chunk = other_outbreak_q[offset : offset + GEMINI_LITE_BATCH_SIZE]
         try:
             ai_map, used_model = summarize_outbreak_batch(
                 chunk, lite_model, fallback_model, gemini_key, cutoffs
@@ -5413,6 +5523,23 @@ def mode_collect(allow_h1: bool = False) -> None:
         print(f"[경고] 완료 분기 AI 브리핑 생성 건너뜀(기존 캐시 유지): {tr_err}")
 
     sync_sheet_to_dashboard_json(ss)
+    cfg_latest = load_config_map(ss)
+    update_weekly_status_doc(
+        ss,
+        cfg_latest,
+        {
+            "mode": "collect",
+            "status": status,
+            "elapsed_sec": time.time() - t0_collect,
+            "new_uids": new_uids_collected,
+            "copub_dup_count": copub_dup_count,
+            "fallback_hits": fallback_hits,
+            "p1_calls": p1_calls,
+            "p2_calls": pass2_hits,
+            "lite_calls": lite_calls,
+            "errors": fetch_errors + ai_errors,
+        },
+    )
 
 
 def mode_resummarize_all(force: bool = False, allow_h1: bool = False) -> None:
@@ -5547,8 +5674,62 @@ def mode_resummarize_all(force: bool = False, allow_h1: bool = False) -> None:
             print(f"  [오류] {chunk[0]['uid']}: {e}")
 
     updated_ob = 0
-    for offset in range(0, len(outbreak_targets), GEMINI_LITE_BATCH_SIZE):
-        chunk = outbreak_targets[offset : offset + GEMINI_LITE_BATCH_SIZE]
+    sentinel_targets = [t for t in outbreak_targets if t.get("source") == "KDCA 표본감시 주간소식지"]
+    other_ob_targets = [t for t in outbreak_targets if t.get("source") != "KDCA 표본감시 주간소식지"]
+
+    for t in sentinel_targets:
+        t["rawText"] = t["factOld"] or t["title"]
+        s_url = safe_str(t.get("sourceUrl"))
+        if s_url:
+            try:
+                d_res = HTTP.get(s_url, timeout=(15, 25))
+                if d_res.status_code == 200:
+                    extracted = _extract_kdca_sentinel_detail_text(d_res.text, t["title"])
+                    if len(extracted) >= 120:
+                        t["rawText"] = extracted
+            except Exception:
+                pass
+        try:
+            ai, used_model = summarize_sentinel_weekly_item(
+                t, deep_model, fallback_model, gemini_key, thinking_p2, cutoffs
+            )
+            if used_model != deep_model:
+                fallback_hits += 1
+            row_i = t["rowIndex"]
+            batch_updates = [
+                {
+                    "range": f"F{row_i}:J{row_i}",
+                    "values": [[
+                        ai.get("title_ko") or t["title"],
+                        "표본감시 주간소식지",
+                        ai["importance"],
+                        ai.get("fact_summary_ko") or t["rawText"],
+                        ai.get("ai_clinical_note") or "",
+                    ]],
+                },
+                {
+                    "range": f"R{row_i}:W{row_i}",
+                    "values": [[
+                        f"{CODE_VERSION}|{used_model}({thinking_p2})",
+                        ai.get("importance_reason", ""),
+                        ai["importance_score"],
+                        ai["score_breakdown"],
+                        ai["critical_exception"],
+                        ai["exception_reason"],
+                    ]],
+                },
+            ]
+            item_ws.batch_update(batch_updates, value_input_option="RAW")
+            updated_ob += 1
+            pass2_hits += 1
+            print(f"  [표본감시 주간소식지 심층 재요약] {updated_ob}/{len(outbreak_targets)}건 갱신 ({used_model})")
+            time.sleep(1.0)
+        except Exception as e:
+            errors.append(f"{t['uid']}: {str(e)[:120]}")
+            print(f"  [오류] {t['uid']}: {e}")
+
+    for offset in range(0, len(other_ob_targets), GEMINI_LITE_BATCH_SIZE):
+        chunk = other_ob_targets[offset : offset + GEMINI_LITE_BATCH_SIZE]
         for t in chunk:
             t["rawText"] = t["factOld"] or t["title"]
         try:
