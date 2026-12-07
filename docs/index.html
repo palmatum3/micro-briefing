@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>임상미생물 주간 브리핑 v8.6.8</title>
+  <title>임상미생물 주간 브리핑 v8.6.9</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <style>
     :root {
@@ -837,6 +837,7 @@
       padding: 11px 13px;
       font-size: 0.87rem;
       color: #1e3a8a;
+      white-space: pre-line;
       margin-bottom: 10px;
     }
     .box-reason {
@@ -1616,7 +1617,7 @@
     <div class="topbar-inner">
       <div class="brand-row">
         <div>
-          <div class="brand-title">임상미생물 주간 브리핑 <span class="ver-pill">v8.6.8</span></div>
+          <div class="brand-title">임상미생물 주간 브리핑 <span class="ver-pill">v8.6.9</span></div>
           <div class="brand-sub" id="brandSub">GitHub Pages 메인 대시보드 · 데이터 불러오는 중...</div>
         </div>
         <div class="meta-actions">
@@ -2124,7 +2125,7 @@
     <div class="footer-note">
       본 대시보드는 공개 학술 초록(PubMed·Crossref) 및 공식 감염병 통계(KDCA·WHO) 기반 참고 요약입니다.
       AI 해석은 원문 사실과 분리 표기되며, 최종 임상·검사실 의사결정 시 반드시 원문을 확인하세요.
-      (북마크는 현재 기기 브라우저에 개인별 저장 · GitHub Pages 메인 단일화 v8.6.8)
+      (북마크는 현재 기기 브라우저에 개인별 저장 · GitHub Pages 메인 단일화 v8.6.9)
     </div>
   </main>
 
@@ -2884,8 +2885,14 @@
     function renderDualAxisChart() {
       const surv = state.data.surveillance || {};
       const year = surv.year || '2026';
+      const nowObj = new Date();
+      const kstNow = new Date(nowObj.getTime() + (9 * 60 + nowObj.getTimezoneOffset()) * 60000);
+      const curYm = kstNow.getFullYear() + '-' + String(kstNow.getMonth() + 1).padStart(2, '0');
+      const curMoNum = kstNow.getMonth() + 1;
+      const maxCompletedMonth = (String(kstNow.getFullYear()) === String(year) && curMoNum > 1) ? (curMoNum - 1) : 12;
+
       const labels = [];
-      for (let m = 1; m <= 12; m++) labels.push(year + '-' + String(m).padStart(2, '0'));
+      for (let m = 1; m <= maxCompletedMonth; m++) labels.push(year + '-' + String(m).padStart(2, '0'));
 
       const palette = {
         'MRSA': '#ef4444',
@@ -2900,6 +2907,7 @@
         const ptMap = {};
         let lastPointVal = null;
         (series.points || []).forEach(pt => {
+          if (!pt || !pt.period || pt.period >= curYm) return;
           const v = state.haiMetric === 'blood' ? pt.blood : pt.nonBlood;
           ptMap[pt.period] = v;
           if (v !== null && v !== undefined) lastPointVal = v;
@@ -2925,6 +2933,7 @@
       const creMap = {};
       let lastCreVal = null;
       ((surv.creSeries && surv.creSeries.current) || []).forEach(pt => {
+        if (!pt || !pt.period || pt.period >= curYm) return;
         creMap[pt.period] = pt.count;
         if (pt.count !== null && pt.count !== undefined) lastCreVal = pt.count;
       });
@@ -2936,7 +2945,7 @@
         : '-';
       datasets.push({
         label: '2급 CRE 월별 신고건수 (우측 축)',
-        endLabelText: 'CRE ' + creEndVal + (creStats.isPartialLatest ? '*' : '') + (creStatusShort ? ' ' + creStatusShort : ''),
+        endLabelText: 'CRE ' + creEndVal + (creStatusShort ? ' ' + creStatusShort : ''),
         endLabelShort: 'CRE ' + creEndVal,
         data: labels.map(ym => (creMap[ym] !== undefined ? creMap[ym] : null)),
         borderColor: '#7c3aed',
@@ -2982,11 +2991,15 @@
         }
       });
 
+      const subMetaEl = document.getElementById('chartSubMeta');
+      if (subMetaEl) {
+        subMetaEl.textContent =
+          year + '년 1월~' + maxCompletedMonth + '월 완료 데이터 기준 · ' + curMoNum + '월 감시 중 | 좌측 Y축: 4급 HAI 분리율 · 우측 Y축: 2급 CRE 신고건수(점선)';
+      }
+
       const creNoteEl = document.getElementById('crePartialNote');
       if (creNoteEl) {
-        creNoteEl.textContent = creStats.isPartialLatest
-          ? ('* CRE는 ' + (surv.partialMonth || '') + ' 집계 중이므로 ' + (creStats.evalPeriod || '') + ' 완료월 기준 평가')
-          : '';
+        creNoteEl.textContent = curMoNum + '월 감시 중 (' + year + '년 1월~' + maxCompletedMonth + '월 기준 표시)';
       }
 
       // 하단 6카드 스트립: 4급 HAI 5종 + 2급 CRE
