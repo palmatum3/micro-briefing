@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
-CODE_VERSION = "v8.6.9"
+CODE_VERSION = "v8.6.10"
 KST = datetime.timezone(datetime.timedelta(hours=9))
 
 SHEET_ITEMS = "items"
@@ -310,7 +310,22 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 OUTPUT_JSON_PATH = ROOT_DIR / "docs" / "data" / "dashboard.json"
 
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "ClinicalMicroBriefing/8.6.9 (Academic Surveillance Bot)"})
+HTTP.headers.update({"User-Agent": "ClinicalMicroBriefing/8.6.10 (Academic Surveillance Bot)"})
+
+def _kr_gov_get(url: str, connect_timeout: int = 30, read_timeout: int = 45, retries: int = 3) -> requests.Response:
+    """한국 정부망(kdca.go.kr · apis.data.go.kr) 해외 접속 지연·일시 타임아웃 대응 재시도 래퍼 (v8.6.10)"""
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            return HTTP.get(url, timeout=(connect_timeout, read_timeout))
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            last_exc = e
+            if attempt < retries:
+                backoff = min(20, 3 * (2 ** (attempt - 1)))
+                print(f"  [정부망 재시도 {attempt}/{retries}] {type(e).__name__} — {backoff}초 후 재접속: {url[:80]}")
+                time.sleep(backoff)
+    raise last_exc if last_exc is not None else RuntimeError(f"정부망 요청 실패: {url[:80]}")
+
 
 
 def now_kst() -> datetime.datetime:
@@ -323,6 +338,19 @@ def now_kst_str() -> str:
 
 def today_kst_str() -> str:
     return now_kst().strftime("%Y-%m-%d")
+
+
+def clamp_future_date(date_str: str, fallback: Optional[str] = None) -> str:
+    """발행일이 오늘(KST)보다 미래인 경우(예: PubMed 예정호 2028-07) 오늘 날짜로 자동 보정 (v8.6.10)"""
+    today = today_kst_str()
+    s = safe_str(date_str)[:10]
+    if not s:
+        return fallback if fallback is not None else today
+    parsed = parse_flexible_date(s)
+    today_d = parse_flexible_date(today)
+    if parsed and today_d and parsed > today_d:
+        return today
+    return parsed.strftime("%Y-%m-%d") if parsed else s
 
 
 def strip_html(text: str) -> str:
@@ -1863,7 +1891,7 @@ def call_kdca_eid(api_key: str, op_name: str, params: Dict[str, str]) -> List[Di
         if v is not None and v != "":
             q_parts.append(f"{urllib.parse.quote(k)}={urllib.parse.quote(str(v))}")
     url = f"{KDCA_EID_BASE_URL}/{op_name}?" + "&".join(q_parts)
-    res = HTTP.get(url, timeout=(15, 45))
+    res = _kr_gov_get(url, connect_timeout=30, read_timeout=45, retries=3)
     body = res.text.strip()
     if res.status_code != 200:
         raise RuntimeError(f"{op_name} HTTP {res.status_code}: {body[:200]}")
@@ -2061,7 +2089,7 @@ def fetch_kdca_sentinel_weekly(start_date_str: str, existing_uids: Optional[Set[
 
     for page in range(1, 11):
         url = f"https://dportal.kdca.go.kr/pot/bbs/BD_selectBbsList.do?q_bbsSn=1010&q_clsfNo=2&q_currPage={page}"
-        res = HTTP.get(url, timeout=(15, 30))
+        res = _kr_gov_get(url, connect_timeout=30, read_timeout=45, retries=3)
         if res.status_code != 200:
             if page == 1:
                 raise RuntimeError(f"표본감시 주간소식지 HTTP {res.status_code}")
@@ -2096,7 +2124,7 @@ def fetch_kdca_sentinel_weekly(start_date_str: str, existing_uids: Optional[Set[
                 for cand_url in (detail_url, view_url):
                     try:
                         time.sleep(0.25)
-                        d_res = HTTP.get(cand_url, timeout=(15, 25))
+                        d_res = _kr_gov_get(cand_url, connect_timeout=30, read_timeout=40, retries=3)
                         if d_res.status_code == 200:
                             extracted = _extract_kdca_sentinel_detail_text(d_res.text, title)
                             if len(extracted) >= 120:
@@ -2131,7 +2159,7 @@ def fetch_kdca_sentinel_weekly(start_date_str: str, existing_uids: Optional[Set[
 
 def fetch_kdca_urgent_alerts(start_date_str: str) -> List[Dict[str, Any]]:
     url = "https://www.kdca.go.kr/kdcaBbs/kdca/41/rssList.do?row=300"
-    res = HTTP.get(url, timeout=(15, 30))
+    res = _kr_gov_get(url, connect_timeout=30, read_timeout=45, retries=3)
     if res.status_code != 200:
         raise RuntimeError(f"KDCA RSS HTTP {res.status_code}")
     cutoff = parse_flexible_date(start_date_str) or datetime.date(2026, 7, 1)
@@ -2175,7 +2203,7 @@ def fetch_kdca_urgent_alerts(start_date_str: str) -> List[Dict[str, Any]]:
 
 def fetch_who_dons(start_date_str: str) -> List[Dict[str, Any]]:
     url = "https://www.who.int/api/news/diseaseoutbreaknews?$top=100&$orderby=PublicationDate%20desc"
-    res = HTTP.get(url, timeout=(15, 30))
+    res = _kr_gov_get(url, connect_timeout=30, read_timeout=45, retries=3)
     if res.status_code != 200:
         raise RuntimeError(f"WHO DONs API HTTP {res.status_code}")
     cutoff = parse_flexible_date(start_date_str) or datetime.date(2026, 7, 1)
@@ -2219,7 +2247,7 @@ def fetch_who_dons(start_date_str: str) -> List[Dict[str, Any]]:
 def fetch_acm_crossref(start_date_str: str) -> List[Dict[str, Any]]:
     from_date = (parse_flexible_date(start_date_str) or datetime.date(2026, 7, 1)).strftime("%Y-%m-%d")
     url = f"https://api.crossref.org/journals/2288-6850/works?filter=from-pub-date:{from_date}&rows=100&sort=published&order=desc"
-    res = HTTP.get(url, timeout=(15, 30))
+    res = _kr_gov_get(url, connect_timeout=30, read_timeout=45, retries=3)
     if res.status_code != 200:
         raise RuntimeError(f"Crossref ACM HTTP {res.status_code}")
     items = res.json().get("message", {}).get("items", [])
@@ -2347,6 +2375,8 @@ def fetch_pubmed_articles(pmids: List[str], ncbi_api_key: str) -> List[Dict[str,
             else:
                 issue = journal.find("JournalIssue") if journal is not None else None
                 pub_date = _format_pubmed_date(issue.find("PubDate") if issue is not None else None)
+            if pub_date:
+                pub_date = clamp_future_date(pub_date, fallback=pub_date)
 
             doi = ""
             has_pmc = False
@@ -3070,7 +3100,7 @@ def _fetch_dportal_guidelines_1001(max_pages: int = 15) -> List[Dict[str, str]]:
 
     for page in range(1, max_pages + 1):
         url = f"https://dportal.kdca.go.kr/pot/bbs/BD_selectBbsList.do?q_bbsSn=1001&q_currPage={page}"
-        res = HTTP.get(url, timeout=(12, 25))
+        res = _kr_gov_get(url, connect_timeout=30, read_timeout=45, retries=3)
         if res.status_code != 200:
             if page == 1:
                 raise RuntimeError(f"dportal 감염병지침 HTTP {res.status_code}")
